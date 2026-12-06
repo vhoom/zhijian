@@ -49,11 +49,52 @@ import static androidx.test.espresso.matcher.ViewMatchers.withId;
 /**
  * Debug 设置入口的真机行为测试。
  *
- * 维护日期：2026年11月14日
+ * 维护日期：2026年12月06日
  */
 public class SettingsActivityTest {
     private InteractionSettingsStore interactions;
     private InterceptionOptions originalWuwei, originalRepair;
+
+    /** 总开关在深浅主题下可关闭，页面重建和重新打开仍保留选择。 */
+    @Test public void protectionSwitchPersistsAcrossRecreationAndThemes() {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        GlobalSettings settings = new GlobalSettings(context, new AppConfig(context));
+        android.content.SharedPreferences preferences = context.getSharedPreferences("global_settings", Context.MODE_PRIVATE);
+        boolean wasPresent = preferences.contains("protection_enabled");
+        boolean original = settings.protectionEnabled();
+        ThemeMode originalTheme = settings.themeMode();
+        try {
+            for (ThemeMode theme : ThemeMode.values()) {
+                settings.setThemeMode(theme);
+                settings.setProtectionEnabled(true);
+                try (ActivityScenario<SettingsActivity> scenario = ActivityScenario.launch(
+                        new Intent(context, SettingsActivity.class))) {
+                    scenario.onActivity(activity -> {
+                        android.widget.Switch control = activity.findViewById(R.id.switch_protection_enabled);
+                        assertTrue(control.isChecked());
+                        control.performClick();
+                        assertEquals(false, settings.protectionEnabled());
+                    });
+                    scenario.recreate();
+                    scenario.onActivity(activity -> assertEquals(false, ((android.widget.Switch)
+                            activity.findViewById(R.id.switch_protection_enabled)).isChecked()));
+                }
+                try (ActivityScenario<SettingsActivity> scenario = ActivityScenario.launch(
+                        new Intent(context, SettingsActivity.class))) {
+                    scenario.onActivity(activity -> {
+                        android.widget.Switch control = activity.findViewById(R.id.switch_protection_enabled);
+                        assertEquals(false, control.isChecked());
+                        control.performClick();
+                        assertTrue(settings.protectionEnabled());
+                    });
+                }
+            }
+        } finally {
+            settings.setThemeMode(originalTheme);
+            if (wasPresent) settings.setProtectionEnabled(original);
+            else preferences.edit().remove("protection_enabled").apply();
+        }
+    }
 
     /** 等待真实应用的启动资源加载，测试操作与用户可交互阶段保持一致。 */
     @Before

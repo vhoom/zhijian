@@ -17,12 +17,13 @@ import java.util.concurrent.CompletableFuture;
  * 跨页面、跨启动保留的全局设置。
  * 分工：AppConfig 是 config.xml 里的出厂值，这里只存用户在设置页改过的覆盖值。
  *
- * 维护日期：2026年11月14日
+ * 维护日期：2026年12月06日
  */
 public final class GlobalSettings {
 
     private static final String FILE = "global_settings";
     private static final String KEY_THEME = "theme_mode";
+    private static final String KEY_PROTECTION_ENABLED = "protection_enabled";
     private static final String KEY_ROW_LIMIT = "usage_row_limit";
     private static final String KEY_CALCULATED_ROWS = "usage_calculated_rows";
     private static final String KEY_SHOW_SETUP_GUIDE = "show_setup_guide";
@@ -84,6 +85,46 @@ public final class GlobalSettings {
      */
     public void setThemeMode(ThemeMode mode) {
         sp.edit().putInt(KEY_THEME, mode.ordinal()).apply();
+    }
+
+    /**
+     * 读取防沉迷总开关，不初始化规则存储；未设置或类型损坏时默认开启。
+     * @param context 应用或组件上下文
+     * @return 是否允许防沉迷提醒和拦截生效
+     */
+    public static boolean readProtectionEnabled(Context context) {
+        SharedPreferences preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        try {
+            return preferences.getBoolean(KEY_PROTECTION_ENABLED, true);
+        } catch (ClassCastException invalidType) {
+            return true;
+        }
+    }
+
+    /**
+     * 保存防沉迷总开关；规则、权限、休息事实和使用统计保持原有数据。
+     * @param enabled 是否允许防沉迷生效
+     */
+    public void setProtectionEnabled(boolean enabled) {
+        sp.edit().putBoolean(KEY_PROTECTION_ENABLED, enabled).apply();
+    }
+
+    /** @return 当前防沉迷总开关，未设置时默认开启 */
+    public boolean protectionEnabled() { return readProtectionEnabled(context); }
+
+    /**
+     * 观察总开关变化，回调在 Android 偏好监听线程执行；调用方负责切换线程和释放。
+     * @param context 读取全局偏好的上下文
+     * @param changed 总开关变化后执行的回调
+     * @return 取消观察的操作，同时强引用监听器，防止被偏好的弱引用回收
+     */
+    public static Runnable observeProtection(Context context, Runnable changed) {
+        SharedPreferences preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        SharedPreferences.OnSharedPreferenceChangeListener listener = (source, key) -> {
+            if (key == null || KEY_PROTECTION_ENABLED.equals(key)) changed.run();
+        };
+        preferences.registerOnSharedPreferenceChangeListener(listener);
+        return () -> preferences.unregisterOnSharedPreferenceChangeListener(listener);
     }
 
     /**

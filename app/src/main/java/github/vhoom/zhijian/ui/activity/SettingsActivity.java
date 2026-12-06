@@ -21,7 +21,7 @@ import github.vhoom.zhijian.util.ui.SystemBars;
  * 设置中心：外观、首页显示、系统配置入口与拦截交互参数。
  * 通用配置接入 GlobalSettings；模式交互由独立绑定器接入独立设置存储。
  *
- * 维护日期：2026年11月13日
+ * 维护日期：2026年12月06日
  */
 public final class SettingsActivity extends ThemedActivity {
     private GlobalSettings settings;
@@ -60,6 +60,9 @@ public final class SettingsActivity extends ThemedActivity {
         renderAppearance();
         new AboutSettingsBinder(this);
 
+        Switch protection = findViewById(R.id.switch_protection_enabled);
+        protection.setChecked(GlobalSettings.readProtectionEnabled(this));
+        protection.setOnCheckedChangeListener((button, checked) -> settings.setProtectionEnabled(checked));
         Switch showGuide = findViewById(R.id.switch_show_guide);
         showGuide.setChecked(settings.showSetupGuide());
         showGuide.setOnCheckedChangeListener((button, checked) -> settings.setShowSetupGuide(checked));

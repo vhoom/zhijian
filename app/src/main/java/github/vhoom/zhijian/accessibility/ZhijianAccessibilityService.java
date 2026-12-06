@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.security.SecureRandom;
 
 import github.vhoom.zhijian.data.store.ZhijianStorage;
+import github.vhoom.zhijian.data.store.settings.GlobalSettings;
 import github.vhoom.zhijian.data.store.PolicySnapshot;
 import github.vhoom.zhijian.ZhijianApplication;
 import github.vhoom.zhijian.data.model.runtime.PendingInterception;
@@ -32,7 +33,7 @@ import java.util.concurrent.Executors;
 /**
  * 前台窗口事件的系统 Adapter；规则解释与交互流程分别交给运行模块和拦截页面。
  *
- * 维护日期：2026年11月17日
+ * 维护日期：2026年12月06日
  */
 public final class ZhijianAccessibilityService extends AccessibilityService {
     private static final String TAG = "ZhijianInterception";
@@ -71,6 +72,9 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
     /** 合并同一模糊窗口的重复通知，避免高频键盘事件不断推迟后台核实。 */
     private String pendingWindowPackage;
     private long evaluationVersion;
+    /** 总开关每次切换递增，防止快速关开后转交旧计算结果。 */
+    private long protectionVersion;
+    private long evaluationProtectionVersion;
     private boolean evaluating;
     private long scheduledAtUptimeMs;
     private int failureCount;
@@ -85,6 +89,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
     private long backHandledVersion = -1L;
     /** 返回后的弹页代次；新的返回请求或服务停止使旧请求失效。 */
     private long backPageGeneration;
+    /** 服务绑定期间持有总开关监听，解绑时释放。 */
+    private Runnable stopProtectionObservation;
 
     /**
      * 系统连接无障碍服务后创建规则判断依赖并发布连接状态。
@@ -95,6 +101,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
         packageFilter = new ManagedPackageFilter(this);
         windowClassifier = new ForegroundWindowClassifier(this);
         runtime = new InterceptionRuntime(this);
+        if (stopProtectionObservation != null) stopProtectionObservation.run();
+        stopProtectionObservation = GlobalSettings.observeProtection(this, this::onProtectionChanged);
         AccessibilityConnection.connected(this);
         DiagnosticLog.info("accessibility", "", "service_connected "
                 + PermissionStatusReader.read(this).describe());
@@ -295,7 +303,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
      */
     private void scheduleEvaluation(long delayMs) {
         long due = SystemClock.uptimeMillis() + Math.max(0L, delayMs);
-        if (stopped || scheduledAtUptimeMs > 0L && scheduledAtUptimeMs <= due) return;
+        if (stopped || !GlobalSettings.readProtectionEnabled(this)
+                || scheduledAtUptimeMs > 0L && scheduledAtUptimeMs <= due) return;
         main.removeCallbacks(scheduledEvaluation);
         scheduledAtUptimeMs = due;
         main.postDelayed(scheduledEvaluation, Math.max(0L, delayMs));
@@ -307,13 +316,15 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
     private void evaluateForeground() {
         scheduledAtUptimeMs = 0L;
         String packageName = foregroundPackage;
-        if (stopped || packageFilter == null || !packageFilter.accepts(packageName)) return;
+        if (stopped || !GlobalSettings.readProtectionEnabled(this)
+                || packageFilter == null || !packageFilter.accepts(packageName)) return;
         if (evaluating || windowConfirmationPending) {
             scheduleEvaluation(250L);
             return;
         }
         evaluating = true;
         evaluationVersion = foregroundVersion;
+        evaluationProtectionVersion = protectionVersion;
         long observedAtMs = foregroundObservedAtMs;
         ((ZhijianApplication) getApplication()).ready().whenComplete((ignored, readyFailure) -> {
             if (readyFailure != null) {
@@ -353,7 +364,11 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
     private void completeEvaluation(String packageName, InterceptionEvaluation result, Throwable failure,
             long evaluatedAtWallMs, long evaluatedAtElapsedMs) {
         evaluating = false;
-        if (stopped) return;
+        if (stopped || !GlobalSettings.readProtectionEnabled(this)) return;
+        if (evaluationProtectionVersion != protectionVersion) {
+            scheduleEvaluation(1L);
+            return;
+        }
         if (windowConfirmationPending) {
             scheduleEvaluation(250L);
             return;
@@ -427,6 +442,7 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
     private void persistSharedRedirect(PendingInterception original, String target) {
         evaluating = true;
         evaluationVersion = foregroundVersion;
+        evaluationProtectionVersion = protectionVersion;
         try {
             evaluator.execute(() -> {
                 try {
@@ -449,6 +465,7 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
      * @param pending 本次前台已复查的限制 @param appLabel 当前目标的显示名称
      */
     private void handleInterception(PendingInterception pending, String appLabel) {
+        if (!GlobalSettings.readProtectionEnabled(this)) return;
         PolicySnapshot policies = ZhijianStorage.get(this).snapshot();
         if (!pending.isCurrent(policies.effectivePolicyId(pending.decision.packageName),
                 policies.revisionOf(pending.decision.policyId), policies.level(), System.currentTimeMillis())) {
@@ -527,7 +544,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
      */
     private boolean canShowAfterBack(long request, long visit, PendingInterception pending,
             RetreatReentryPolicy.Action action) {
-        if (stopped || request != backPageGeneration || foregroundVersion > visit + 1L) return false;
+        if (stopped || !GlobalSettings.readProtectionEnabled(this)
+                || request != backPageGeneration || foregroundVersion > visit + 1L) return false;
         String target = pending.decision.packageName;
         if (!Objects.equals(target, foregroundPackage) && (action == RetreatReentryPolicy.Action.BACK_ONLY
                 || !Objects.equals(getPackageName(), foregroundPackage)
@@ -607,7 +625,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
      */
     private void verifyLaunch(long request, PendingInterception pending) {
         boolean waitingAfterBack = isWaitingAfterBack(request);
-        if (stopped || !pending.decision.packageName.equals(foregroundPackage) && !waitingAfterBack) {
+        if (stopped || !GlobalSettings.readProtectionEnabled(this)
+                || !pending.decision.packageName.equals(foregroundPackage) && !waitingAfterBack) {
             InterceptionLaunchDiagnostics.cancel(request);
             return;
         }
@@ -623,12 +642,32 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
      */
     private void stopEvaluation() {
         stopped = true;
+        if (stopProtectionObservation != null) stopProtectionObservation.run();
+        stopProtectionObservation = null;
         backPageGeneration++;
         InterceptionLaunchDiagnostics.cancel(launchRequest);
         DiagnosticLog.info("accessibility", "", "service_stopped");
         main.removeCallbacksAndMessages(null);
         scheduledAtUptimeMs = 0L;
         evaluator.shutdownNow();
+    }
+
+    /** 总开关变化使旧评估和返回后弹页失效；开启后补查当前前台。 */
+    private void onProtectionChanged() {
+        if (stopped) return;
+        protectionVersion++;
+        foregroundVersion++;
+        backPageGeneration++;
+        lastLaunchKey = "";
+        backHandledVersion = -1L;
+        backPageLaunchRequest = -1L;
+        InterceptionLaunchDiagnostics.cancel(launchRequest);
+        main.removeCallbacks(scheduledEvaluation);
+        scheduledAtUptimeMs = 0L;
+        if (GlobalSettings.readProtectionEnabled(this)) {
+            if (packageFilter != null && packageFilter.accepts(foregroundPackage)) scheduleEvaluation(1L);
+            else initializeForeground();
+        }
     }
 
     /**
