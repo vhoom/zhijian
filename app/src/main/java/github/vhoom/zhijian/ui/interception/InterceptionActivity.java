@@ -28,6 +28,7 @@ import github.vhoom.zhijian.data.model.settings.InterceptionOptions;
 import github.vhoom.zhijian.data.model.settings.SecondsRange;
 import github.vhoom.zhijian.data.store.ZhijianStorage;
 import github.vhoom.zhijian.data.store.settings.InteractionSettingsStore;
+import github.vhoom.zhijian.data.store.settings.GlobalSettings;
 import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.InterceptionFlow;
 import github.vhoom.zhijian.domain.interception.ModeFlowPlan;
@@ -56,7 +57,7 @@ import static github.vhoom.zhijian.ui.interception.request.InterceptionIntents.*
 /**
  * 全屏拦截协调层：接收请求、装配独立页面、执行状态机效果和保存结果。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月06日
  */
 public final class InterceptionActivity extends ThemedActivity {
     private static final String TAG = "ZhijianInterception";
@@ -109,6 +110,8 @@ public final class InterceptionActivity extends ThemedActivity {
     private int requestGeneration;
     private boolean recoveryChecking;
     private boolean resumed;
+    /** 页面存活期间观察总开关，关闭时结束正式拦截任务。 */
+    private Runnable stopProtectionObservation;
     /** 下一次装配首屏时重抽控件；系统恢复沿用原种子。 */
     private boolean refreshInitialActionsOnResume;
     private int recoveryGeneration;
@@ -179,6 +182,7 @@ public final class InterceptionActivity extends ThemedActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        stopProtectionObservation = GlobalSettings.observeProtection(this, this::closeIfProtectionDisabled);
         DiagnosticLog.info("activity", getIntent().getStringExtra(EXTRA_SESSION), "on_create");
         whenStorageReady(() -> initialize(savedInstanceState));
     }
@@ -234,6 +238,7 @@ public final class InterceptionActivity extends ThemedActivity {
      * @param state 待恢复或处理的状态快照
      */
     private void initialize(Bundle state) {
+        if (closeIfProtectionDisabled()) return;
         setContentView(R.layout.activity_interception);
         hideSystemBars();
         debugPreview = BuildConfig.DEBUG && getIntent().getBooleanExtra(EXTRA_DEBUG_PREVIEW, false);
@@ -253,6 +258,7 @@ public final class InterceptionActivity extends ThemedActivity {
      * @param state 待恢复或处理的状态快照
      */
     private void loadRequest(Bundle state) {
+        if (closeIfProtectionDisabled()) return;
         if (submissionObserver != null) submissionObserver.close();
         requestGeneration++;
         recoveryChecking = false;
@@ -582,6 +588,7 @@ public final class InterceptionActivity extends ThemedActivity {
      * @param event 系统事件或当前状态机收到的交互事件
      */
     private void dispatch(InterceptionEvent event) {
+        if (closeIfProtectionDisabled()) return;
         if (busy || flow == null || pageTransition.isRunning()) return;
         InterceptionFlow.Transition transition = flow.dispatch(stage, event,
                 decision.kind == InterceptionDecision.Kind.INTERRUPT
@@ -623,6 +630,7 @@ public final class InterceptionActivity extends ThemedActivity {
      * @param returnToTarget 规则已经解除时，是否允许本次复查关闭页面并返回目标应用
      */
     private void recheckForRecovery(boolean returnToTarget) {
+        if (closeIfProtectionDisabled()) return;
         if (!resumed || busy || recoveryChecking || decision == null) return;
         if (debugPreview) {
             if (returnToTarget) {
@@ -642,6 +650,7 @@ public final class InterceptionActivity extends ThemedActivity {
                     if (isDestroyed() || !resumed || checkedGeneration != requestGeneration
                             || checkedRecovery != recoveryGeneration) return;
                     recoveryChecking = false;
+                    if (closeIfProtectionDisabled()) return;
                     if (busy) return; // 放行尚未落盘时，自然恢复的旧回调不能提前返回目标。
                     if (failure != null) {
                         DiagnosticLog.error("recovery", sessionId, "rule_recheck_failed", failure);
@@ -722,6 +731,7 @@ public final class InterceptionActivity extends ThemedActivity {
         int generation = requestGeneration;
         submissionObserver = new FutureUiObserver<>(current.save(this), this, (ignored, failure) -> {
             if (!resumed || current != submission || generation != requestGeneration) return;
+            if (closeIfProtectionDisabled()) return;
             boolean allow = current.effect != InterceptionEffect.RETURN_HOME;
             if (failure != null && allow) {
                 DiagnosticLog.error("outcome", current.sessionId, "save_failed effect=" + current.effect.name(), failure);
@@ -782,6 +792,7 @@ public final class InterceptionActivity extends ThemedActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (closeIfProtectionDisabled()) return;
         resumed = true;
         if (submission != null) {
             observeSubmission();
@@ -860,9 +871,20 @@ public final class InterceptionActivity extends ThemedActivity {
     @Override
     protected void onDestroy() {
         if (submissionObserver != null) submissionObserver.close();
+        if (stopProtectionObservation != null) stopProtectionObservation.run();
+        stopProtectionObservation = null;
         if (previewPanel != null) previewPanel.close();
         stopTimers();
         super.onDestroy();
+    }
+
+    /** @return 总开关关闭时直接结束正式任务，不写入放行或挑战完成结果；预览保持可用 */
+    private boolean closeIfProtectionDisabled() {
+        boolean preview = BuildConfig.DEBUG && getIntent().getBooleanExtra(EXTRA_DEBUG_PREVIEW, false);
+        if (preview || GlobalSettings.readProtectionEnabled(this)) return false;
+        stopTimers();
+        finishAndRemoveTask();
+        return true;
     }
 
     /** 集中取消摩擦、规则恢复和单词解锁计时任务。 */

@@ -154,6 +154,7 @@
     <string name="policy_reset_done">已恢复默认策略</string>
 
     <string name="settings_theme_title">界面配色</string>
+    <string name="settings_protection_enabled">防沉迷生效总开关</string>
     <string name="theme_mode_system">跟随系统</string>
     <string name="theme_mode_light">白天</string>
     <string name="theme_mode_dark">夜间</string>

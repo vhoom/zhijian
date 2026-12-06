@@ -39,7 +39,7 @@ import java.util.Collections;
 /**
  * 规则模块的 Android 运行入口：组合配置快照、系统用量和持久化放行。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月06日
  */
 public final class InterceptionRuntime {
     private static final long MINUTE_MS = 60_000L;
@@ -108,9 +108,10 @@ public final class InterceptionRuntime {
     /**
      * 在保存展示或实际启动页面前复查已提交的放行事实，阻止旧检查结果覆盖新确认。
      * @param decision 待展示的冻结规则决定
-     * @return 当前有效通行证或同规则访问确认是否已使该展示失效
+     * @return 总开关关闭、有效通行证或同规则访问确认是否已使该展示失效
      */
     public boolean isPresentationSuppressed(InterceptionDecision decision) {
+        if (!protectionEnabled()) return true;
         ZhijianStorage.State state = storage.state();
         long wall = System.currentTimeMillis();
         long elapsed = SystemClock.elapsedRealtime();
@@ -135,6 +136,7 @@ public final class InterceptionRuntime {
      * @param foregroundObservedAtMs 服务最近确认该应用处于前台的墙钟时间
      */
     public InterceptionEvaluation evaluate(String packageName, long foregroundObservedAtMs) {
+        if (!protectionEnabled()) return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
         long nowWall = System.currentTimeMillis();
         long nowElapsed = SystemClock.elapsedRealtime();
         PolicySnapshot policies = storage.snapshot();
@@ -158,7 +160,9 @@ public final class InterceptionRuntime {
         }
         ReminderUsageReader.Snapshot usage = reminderReader.read(policies, policyId, configured, policy,
                 packageName, foregroundObservedAtMs, bootId, nowWall, nowElapsed, zoneId, rests);
-        if (storage.snapshot() != policies) return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
+        if (!protectionEnabled() || storage.snapshot() != policies) {
+            return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
+        }
         iterator = rests.iterator();
         while (iterator.hasNext()) {
             PendingInterception rest = iterator.next();
@@ -279,7 +283,7 @@ public final class InterceptionRuntime {
     /** @param policies 判定时的配置 @param rest 新触发事实 @return 配置仍相同时原子保存，过期计算交给下次复查 */
     private boolean saveRest(PolicySnapshot policies, PendingInterception rest) {
         return ContinuousUsageReader.withCycleLock(() -> {
-            if (storage.snapshot() != policies || pendingStore.restFor(rest) != null) return false;
+            if (!protectionEnabled() || storage.snapshot() != policies || pendingStore.restFor(rest) != null) return false;
             pendingStore.saveRest(rest);
             return true;
         });
@@ -422,6 +426,9 @@ public final class InterceptionRuntime {
      * 返回本次系统启动身份，供放行倒计时恢复使用。
      */
     public String bootId() { return bootId; }
+
+    /** @return 当前是否允许规则评估和展示；不缓存开关，跨实例读取同一偏好 */
+    private boolean protectionEnabled() { return settings.protectionEnabled(); }
 
     /** 从真实用量事件读取当前前台包名，供服务首次连接时补查。 */
     public String currentForegroundPackage() {

@@ -64,6 +64,22 @@
                 <View style="@style/Widget.App.SettingsDivider" />
 
                 <Switch
+                    android:id="@+id/switch_protection_enabled"
+                    style="@style/Widget.App.Switch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingStart="@dimen/space_md"
+                    android:paddingEnd="@dimen/space_md"
+                    android:paddingTop="@dimen/space_sm"
+                    android:paddingBottom="@dimen/space_sm"
+                    android:switchPadding="@dimen/space_sm"
+                    android:text="@string/settings_protection_enabled"
+                    android:textAppearance="@style/TextAppearance.App.BodyMd"
+                    android:textColor="@color/ink" />
+
+                <View style="@style/Widget.App.SettingsDivider" />
+
+                <Switch
                     android:id="@+id/switch_show_guide"
                     android:paddingStart="@dimen/space_md"
                     android:paddingEnd="@dimen/space_md"
