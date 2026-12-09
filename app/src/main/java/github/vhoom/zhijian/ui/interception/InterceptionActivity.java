@@ -32,6 +32,7 @@ import github.vhoom.zhijian.data.store.settings.GlobalSettings;
 import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.InterceptionFlow;
 import github.vhoom.zhijian.domain.interception.ModeFlowPlan;
+import github.vhoom.zhijian.runtime.interception.VisibleInterception;
 import github.vhoom.zhijian.ui.activity.ThemedActivity;
 import github.vhoom.zhijian.ui.interception.page.InterceptionPage;
 import github.vhoom.zhijian.ui.interception.page.InterceptionPageRegistry;
@@ -57,7 +58,7 @@ import static github.vhoom.zhijian.ui.interception.request.InterceptionIntents.*
 /**
  * 全屏拦截协调层：接收请求、装配独立页面、执行状态机效果和保存结果。
  *
- * 维护日期：2026年12月06日
+ * 维护日期：2026年12月09日
  */
 public final class InterceptionActivity extends ThemedActivity {
     private static final String TAG = "ZhijianInterception";
@@ -74,6 +75,7 @@ public final class InterceptionActivity extends ThemedActivity {
     private final Runnable resetTick = this::updateReset;
     private final Runnable ruleTick = this::recheckVisibleRules;
     private final InterceptionPageRegistry pageRegistry = new InterceptionPageRegistry();
+    private final VisibleInterception visibleWindow = new VisibleInterception();
     private final PageTransition pageTransition = new PageTransition();
     private InteractionSettingsStore interactionStore;
     private InteractionSettings interactionSettings;
@@ -206,13 +208,22 @@ public final class InterceptionActivity extends ThemedActivity {
      * @param reopened 是否由重新打开页面产生，后台规则更新为 false
      */
     private void acceptRequest(Intent intent, boolean reopened) {
-        if (reopened && pageContainer == null) {
-            refreshInitialActionsOnResume = true;
-            refreshChallengeOnResume = true;
+        if (pageContainer == null) {
+            setIntent(intent);
+            refreshInitialActionsOnResume = reopened;
+            refreshChallengeOnResume = reopened;
+            return;
         }
+        InterceptionDecision incoming = readDecision(intent);
+        if (incoming == null) return;
         Bundle retained = null;
-        if (pageContainer != null && sessionId != null && sessionId.equals(intent.getStringExtra(EXTRA_SESSION))
+        if (sessionId != null && sessionId.equals(intent.getStringExtra(EXTRA_SESSION))
                 && !debugPreview && !(BuildConfig.DEBUG && intent.getBooleanExtra(EXTRA_DEBUG_PREVIEW, false))) {
+            if (reopened && !refreshChallengeOnResume && (activePage != null || busy)
+                    && decision.samePresentation(incoming)) {
+                confirmVisibleRequest();
+                return;
+            }
             retained = new Bundle();
             onSaveInstanceState(retained);
             if (reopened) retained.remove(STATE_CHALLENGE_ENTRY);
@@ -229,7 +240,7 @@ public final class InterceptionActivity extends ThemedActivity {
             }
         }
         setIntent(intent);
-        if (pageContainer != null) loadRequest(retained);
+        loadRequest(retained, incoming);
     }
 
     /**
@@ -248,35 +259,17 @@ public final class InterceptionActivity extends ThemedActivity {
         countdown = new RestCountdownPresentation(findViewById(R.id.interception_countdown));
         pageContainer = findViewById(R.id.interception_page_container);
         savingPage = findViewById(R.id.interception_page_saving);
-        loadRequest(state);
+        loadRequest(state, readDecision(getIntent()));
         if (resumed) recheckVisibleRules();
     }
 
-    /**
-     * 校验 Intent、读取独立设置，并恢复或创建本次拦截状态机。
-     *
-     * @param state 待恢复或处理的状态快照
-     */
-    private void loadRequest(Bundle state) {
-        if (closeIfProtectionDisabled()) return;
-        if (submissionObserver != null) submissionObserver.close();
-        requestGeneration++;
-        recoveryChecking = false;
-        ruleRecheckDeadlineElapsedMs = 0L;
-        stopTimers();
-        Intent intent = getIntent();
-        debugPreview = BuildConfig.DEBUG && intent.getBooleanExtra(EXTRA_DEBUG_PREVIEW, false);
-        debugGallery = BuildConfig.DEBUG && debugPreview && intent.getBooleanExtra(EXTRA_DEBUG_GALLERY, false);
-
-        int requestedDebugPage = 0;
-        if (BuildConfig.DEBUG) {
-            requestedDebugPage = state != null && state.containsKey(STATE_DEBUG_PAGE)
-                    ? state.getInt(STATE_DEBUG_PAGE) : intent.getIntExtra(EXTRA_DEBUG_PAGE, 0);
-        }
-        debugPageIndex = BuildConfig.DEBUG && debugGallery
-                ? Math.floorMod(requestedDebugPage, InterceptionIntents.PAGE_COUNT) : 0;
+    /** @param intent 本次完整拦截请求 @return 有效的规则决定，损坏时记录错误并关闭页面 */
+    private InterceptionDecision readDecision(Intent intent) {
         try {
-            decision = new InterceptionDecision(
+            if (android.text.TextUtils.isEmpty(intent.getStringExtra(EXTRA_SESSION))) {
+                throw new IllegalArgumentException("Missing interception session");
+            }
+            return new InterceptionDecision(
                     intent.getStringExtra(EXTRA_PACKAGE),
                     intent.getStringExtra(EXTRA_POLICY),
                     intent.getLongExtra(EXTRA_REVISION, -1),
@@ -294,8 +287,30 @@ public final class InterceptionActivity extends ThemedActivity {
             DiagnosticLog.error("activity", intent.getStringExtra(EXTRA_SESSION),
                     "invalid_interception_request", invalidRequest);
             finishAndRemoveTask();
-            return;
+            return null;
         }
+    }
+
+    /** @param state 待恢复的状态快照 @param incoming 已解析的请求，校验失败时为空 */
+    private void loadRequest(Bundle state, InterceptionDecision incoming) {
+        if (incoming == null || closeIfProtectionDisabled()) return;
+        if (submissionObserver != null) submissionObserver.close();
+        requestGeneration++;
+        recoveryChecking = false;
+        ruleRecheckDeadlineElapsedMs = 0L;
+        stopTimers();
+        visibleWindow.hide();
+        Intent intent = getIntent();
+        debugPreview = BuildConfig.DEBUG && intent.getBooleanExtra(EXTRA_DEBUG_PREVIEW, false);
+        debugGallery = BuildConfig.DEBUG && debugPreview && intent.getBooleanExtra(EXTRA_DEBUG_GALLERY, false);
+        int requestedDebugPage = 0;
+        if (BuildConfig.DEBUG) {
+            requestedDebugPage = state != null && state.containsKey(STATE_DEBUG_PAGE)
+                    ? state.getInt(STATE_DEBUG_PAGE) : intent.getIntExtra(EXTRA_DEBUG_PAGE, 0);
+        }
+        debugPageIndex = BuildConfig.DEBUG && debugGallery
+                ? Math.floorMod(requestedDebugPage, InterceptionIntents.PAGE_COUNT) : 0;
+        decision = incoming;
         sessionId = intent.getStringExtra(EXTRA_SESSION);
         occurredAtMs = intent.getLongExtra(EXTRA_OCCURRED, System.currentTimeMillis());
         boolean sameSession = state != null && sessionId.equals(state.getString(STATE_SESSION));
@@ -403,7 +418,8 @@ public final class InterceptionActivity extends ThemedActivity {
 
     /** 已完成页面装配且真正获得窗口焦点后，才确认拦截页面可见。 */
     private void confirmVisibleRequest() {
-        if (!debugPreview && activePage != null && sessionId != null && hasWindowFocus()) {
+        if (!debugPreview && !isFinishing() && (activePage != null || busy) && sessionId != null && hasWindowFocus()) {
+            visibleWindow.show(sessionId, decision);
             InterceptionLaunchDiagnostics.shown(sessionId);
         }
     }
@@ -477,7 +493,7 @@ public final class InterceptionActivity extends ThemedActivity {
         if (!BuildConfig.DEBUG || !debugPreview) return;
         if (previewPanel != null) previewPanel.dismiss();
         setIntent(request);
-        loadRequest(null);
+        loadRequest(null, readDecision(request));
     }
 
     /** 跟随实际流程更新调试菜单；生产请求切入时彻底移除入口。 */
@@ -669,14 +685,7 @@ public final class InterceptionActivity extends ThemedActivity {
                     }
                     PendingInterception updated = result.pending;
                     if (updated == null) { main.postDelayed(resetTick, 1_000L); return; }
-                    boolean sameReason = updated.sessionId.equals(sessionId) && updated.decision.kind == decision.kind
-                            && updated.decision.policyId.equals(decision.policyId)
-                            && updated.decision.policyRevision == decision.policyRevision
-                            && updated.decision.trigger == decision.trigger
-                            && updated.decision.windowId.equals(decision.windowId)
-                            && updated.decision.level == decision.level
-                            && updated.decision.resetAtMs == decision.resetAtMs
-                            && updated.decision.minimumInterruptionPauseDurationMs == decision.minimumInterruptionPauseDurationMs;
+                    boolean sameReason = updated.sessionId.equals(sessionId) && decision.samePresentation(updated.decision);
                     if (sameReason) {
                         if (decision.kind == InterceptionDecision.Kind.INTERRUPT) {
                             pauseDeadlineElapsedMs = updated.startedElapsedMs
@@ -727,6 +736,7 @@ public final class InterceptionActivity extends ThemedActivity {
         if (submissionObserver != null) submissionObserver.close();
         hideAllPages();
         savingPage.setVisibility(View.VISIBLE);
+        confirmVisibleRequest();
         InterceptionSubmission current = submission;
         int generation = requestGeneration;
         submissionObserver = new FutureUiObserver<>(current.save(this), this, (ignored, failure) -> {
@@ -832,6 +842,7 @@ public final class InterceptionActivity extends ThemedActivity {
     /** 完整离开前台后标记下一次首屏打开；旋转与新实例恢复继续使用已保存种子。 */
     @Override
     protected void onStop() {
+        visibleWindow.hide();
         if (!debugPreview && activePage != null && !busy && !isChangingConfigurations()) {
             refreshChallengeOnResume = true;
         }
@@ -870,6 +881,7 @@ public final class InterceptionActivity extends ThemedActivity {
     /** 销毁页面前移除所有 Handler 回调。 */
     @Override
     protected void onDestroy() {
+        visibleWindow.hide();
         if (submissionObserver != null) submissionObserver.close();
         if (stopProtectionObservation != null) stopProtectionObservation.run();
         stopProtectionObservation = null;
@@ -928,6 +940,7 @@ public final class InterceptionActivity extends ThemedActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) visibleWindow.hide();
         if (hasFocus && pageContainer != null) {
             hideSystemBars();
             confirmVisibleRequest();

@@ -10,6 +10,7 @@ import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.ReminderSchedule;
 import github.vhoom.zhijian.domain.interception.ReminderRestPolicy;
 import github.vhoom.zhijian.domain.interception.RuleWindowSchedule;
+import github.vhoom.zhijian.domain.interception.UsageEvidence;
 import github.vhoom.zhijian.domain.usage.ContinuousUsageCycle;
 import github.vhoom.zhijian.domain.usage.ContinuousRestPolicy;
 import github.vhoom.zhijian.util.permission.PermissionStatusReader;
@@ -24,7 +25,7 @@ import java.util.Set;
 /**
  * 提醒计时适配器：全天持续统计，活动时段与已触发的跨时段休息各自持久化。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class ReminderUsageReader {
     private final Context context;
@@ -48,9 +49,9 @@ public final class ReminderUsageReader {
     public Snapshot read(PolicySnapshot policies, String policyId, RuleGroup source, RuleGroup policy,
             String target, long observedMs, String bootId, long wall, long elapsed, String zoneId,
             List<PendingInterception> rests) {
-        Snapshot snapshot = new Snapshot();
-        snapshot.allDayKey = policyId;
         boolean available = PermissionStatusReader.hasUsageAccess(context);
+        Snapshot snapshot = new Snapshot(available);
+        snapshot.allDayKey = policyId;
         Map<String, Scope> scopes = new HashMap<>();
         long trackingFloor = policies.usageFloorMillis(policyId, bootId, wall, elapsed);
         if (ReminderSchedule.hasAllDay(source)) {
@@ -158,9 +159,34 @@ public final class ReminderUsageReader {
         private final Set<String> replacedOccurrences = new HashSet<>();
         private String activeKey, activeWindowId, allDayKey;
         private ContinuousUsageCycle allDay;
+        private final boolean available;
 
-        /** 只由适配器创建检查快照。 */
-        private Snapshot() { }
+        /** @param available 本次读取时是否有使用情况访问权限 */
+        private Snapshot(boolean available) { this.available = available; }
+
+        /** @param wall 点击墙钟毫秒 @param zoneId 本地时区 @param bootId 点击时的启动身份
+         * @param elapsed 点击单调毫秒 @return 截至点击时可确认的全天与活动窗口用量 */
+        public UsageEvidence reminderEvidence(long wall, String zoneId, String bootId, long elapsed) {
+            Map<String, Long> windows = new HashMap<>();
+            if (activeKey != null) windows.put(activeWindowId, usedAt(cycles.get(activeKey), bootId, wall, elapsed,
+                    ceilings.get(activeKey)));
+            return new UsageEvidence(available, wall, zoneId, 0L, 0L, 0L, usedAt(allDay, bootId, wall, elapsed,
+                    Long.MAX_VALUE), Collections.emptyMap(), windows);
+        }
+
+        /** @param rest 点击前已到期的事实 @param bootId 点击时的启动身份 @param wall 点击墙钟毫秒
+         * @param elapsed 点击单调毫秒 @return 包含已知触发用量、排除之后可能新增用量的确认起点 */
+        public long usedAtConfirmation(PendingInterception rest, String bootId, long wall, long elapsed) {
+            return Math.max(rest.decision.currentValue, usedAt(cycle(rest), bootId, wall, elapsed, rest.continuousCeilingMs));
+        }
+
+        /** @param cycle 最近一次已提交周期 @param bootId 点击时的启动身份 @param wall 点击墙钟毫秒
+         * @param elapsed 点击单调毫秒 @param ceiling 窗口用量截止墙钟毫秒 @return 最晚样本超前时仍可归于点击前的用量 */
+        private static long usedAt(ContinuousUsageCycle cycle, String bootId, long wall, long elapsed, long ceiling) {
+            if (cycle == null) return 0L;
+            long later = cycle.bootId.equals(bootId) ? Math.max(0L, cycle.elapsedMs - elapsed) : 0L;
+            return Math.max(0L, cycle.usedMs - Math.min(later, Math.max(0L, ceiling - wall)));
+        }
         /** @return 只读的全天连续周期，未配置时为空 */
         public ContinuousUsageCycle allDay() { return allDay; }
         /** @return 最近已结束窗口的只读发生列表，供边界兜底复查 */

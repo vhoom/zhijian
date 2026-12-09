@@ -19,7 +19,7 @@ import java.util.function.LongPredicate;
 /**
  * 持久化一次应用访问的禁用忽略；后台前台观察和结果提交共用原子偏好快照。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class BlockContinuationStore {
     private static final Object LOCK = new Object();
@@ -62,6 +62,13 @@ public final class BlockContinuationStore {
      * @return 是否保存成功；已切走、规则变化或确认之后的新展示均不创建忽略
      */
     public boolean ignore(PendingInterception pending, InterceptionDecision confirmed, long confirmedAtMs) {
+        return ignore(pending, confirmed, confirmedAtMs, () -> { });
+    }
+
+    /** @param pending 仍在展示的会话 @param confirmed 用户确认的规则 @param confirmedAtMs 点击墙钟毫秒
+     * @param saveDueReminders 身份校验成功后先保存同次提醒，失败时禁用仍可重试 @return 是否已保存本次访问确认 */
+    public boolean ignore(PendingInterception pending, InterceptionDecision confirmed, long confirmedAtMs,
+            Runnable saveDueReminders) {
         if (confirmed.level == ControlLevel.SEAL || confirmed.kind != InterceptionDecision.Kind.BLOCK) {
             throw new IllegalArgumentException("Only interactive blocks can be continued");
         }
@@ -73,6 +80,7 @@ public final class BlockContinuationStore {
         synchronized (LOCK) {
             String foreground = preferences.getString(FOREGROUND, confirmed.packageName);
             if (!foreground.equals(confirmed.packageName)) return false;
+            saveDueReminders.run();
             List<BlockContinuation> values = read(confirmed.packageName, pending.bootId);
             values.removeIf(value -> value.matches(confirmed));
             values.add(continuation);

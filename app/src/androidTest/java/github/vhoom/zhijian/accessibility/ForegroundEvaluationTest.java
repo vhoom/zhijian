@@ -22,7 +22,9 @@ import github.vhoom.zhijian.data.model.runtime.InterceptionRecord;
 import github.vhoom.zhijian.data.store.RuntimeStateStore;
 import github.vhoom.zhijian.data.store.settings.GlobalSettings;
 import github.vhoom.zhijian.domain.interception.RetreatReentryPolicy;
+import github.vhoom.zhijian.fixture.IsolatedVisitContext;
 import github.vhoom.zhijian.runtime.interception.InterceptionRuntime;
+import github.vhoom.zhijian.runtime.interception.VisibleInterception;
 import github.vhoom.zhijian.util.config.AppConfig;
 import github.vhoom.zhijian.util.diagnostics.InterceptionLaunchDiagnostics;
 import github.vhoom.zhijian.util.time.BootIdentity;
@@ -43,7 +45,7 @@ import static org.junit.Assert.assertFalse;
 /**
  * 在主线程复现前台检查、闭关返回兜底及窗口回执等待之间的竞争。
  *
- * 维护日期：2026年11月17日
+ * 维护日期：2026年12月09日
  */
 public class ForegroundEvaluationTest {
     /** 在测试线程等待提交快照就绪，避免单独运行时依赖其他用例的初始化顺序。 */
@@ -241,6 +243,57 @@ public class ForegroundEvaluationTest {
                 assertTrue(pending.sessionId.equals(launch.getStringExtra("interception.session")));
                 assertScheduled(service);
             } finally { service.onDestroy(); }
+        });
+    }
+
+    /** 目标误报前台时，已聚焦的同一会话跨过重试期限也不再启动；窗口离开后仍能重进。 */
+    @Test public void confirmedWindowSuppressesRepeatedLaunchUntilItLeaves() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            ZhijianAccessibilityService service = prepareBusyService();
+            VisibleInterception window = new VisibleInterception();
+            try {
+                PendingInterception pending = currentPending(service, "visible-window");
+                RecordingContext context = (RecordingContext) service.getBaseContext();
+                completeEvaluation(service, "test.current", InterceptionEvaluation.restore(pending));
+                assertTrue(context.lastLaunch != null);
+                window.show(pending.sessionId, pending.decision);
+                context.lastLaunch = null;
+                write(service, "lastLaunchElapsed", SystemClock.elapsedRealtime() - 2_000L);
+                completeEvaluation(service, "test.current", InterceptionEvaluation.restore(pending));
+                assertTrue("Repeated checks must leave the focused page alone", context.lastLaunch == null);
+                window.hide();
+                completeEvaluation(service, "test.current", InterceptionEvaluation.restore(pending));
+                assertTrue("A real return must still launch the page", context.lastLaunch != null);
+            } finally {
+                window.hide();
+                service.onDestroy();
+            }
+        });
+    }
+
+    /** 拦截页仍获焦时底层 Activity 事件保持止间前台，真实失焦以后同一个目标事件可以通过。 */
+    @Test public void underlyingActivityCannotTakeForegroundWhileInterceptionHasFocus() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            ZhijianAccessibilityService service = prepareBusyService();
+            VisibleInterception window = new VisibleInterception();
+            try (IsolatedVisitContext visits = new IsolatedVisitContext(service.getBaseContext())) {
+                write(service, "runtime", new InterceptionRuntime(visits));
+                PendingInterception pending = currentPending(service, "foreground-window");
+                write(service, "foregroundPackage", service.getPackageName());
+                window.show(pending.sessionId, pending.decision);
+                sendWindow(service, "test.current");
+                assertTrue((boolean) read(service, "windowConfirmationPending"));
+                invoke(service, "completeWindowConfirmation",
+                        new Class<?>[]{long.class, String.class, long.class, String.class, Throwable.class},
+                        read(service, "windowEventGeneration"), "test.current", System.currentTimeMillis(), "test.current", null);
+                assertTrue(service.getPackageName().equals(read(service, "foregroundPackage")));
+                window.hide();
+                sendWindow(service, "test.current");
+                assertTrue("Target must become eligible on return", "test.current".equals(read(service, "foregroundPackage")));
+            } finally {
+                window.hide();
+                service.onDestroy();
+            }
         });
     }
 

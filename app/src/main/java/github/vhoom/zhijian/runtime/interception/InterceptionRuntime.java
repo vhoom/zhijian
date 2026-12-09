@@ -11,6 +11,7 @@ import github.vhoom.zhijian.data.store.interception.BlockContinuationStore;
 import github.vhoom.zhijian.data.model.runtime.BlockContinuation;
 import github.vhoom.zhijian.data.model.policy.ControlLevel;
 import github.vhoom.zhijian.data.model.policy.RuleGroup;
+import github.vhoom.zhijian.data.model.policy.RuleType;
 import github.vhoom.zhijian.domain.interception.WeekdayRuleSchedule;
 import github.vhoom.zhijian.data.source.ReminderUsageReader;
 import github.vhoom.zhijian.data.source.ContinuousUsageReader;
@@ -35,11 +36,13 @@ import java.time.ZoneId;
 import java.util.UUID;
 import java.util.List;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 规则模块的 Android 运行入口：组合配置快照、系统用量和持久化放行。
  *
- * 维护日期：2026年12月06日
+ * 维护日期：2026年12月09日
  */
 public final class InterceptionRuntime {
     private static final long MINUTE_MS = 60_000L;
@@ -120,6 +123,16 @@ public final class InterceptionRuntime {
                 && grant.remainingMs(bootId, wall, elapsed) > 0L) || isContinuedBlock(decision);
     }
 
+    /** @param pending 即将送往窗口的判定 @return 是否已放行或已由并发提交确认该轮提醒 */
+    public boolean isLaunchSuppressed(PendingInterception pending) {
+        InterceptionDecision decision = pending.decision;
+        if (isPresentationSuppressed(decision)) return true;
+        if (decision.kind != InterceptionDecision.Kind.INTERRUPT || decision.level == ControlLevel.SEAL) return false;
+        PendingInterception rest = pendingStore.restFor(pending);
+        return rest != null && rest.occurredAtMs == pending.occurredAtMs
+                && ReminderRepeatPolicy.remainingUsage(rest, decision.currentValue, decision.level, decision.limitValue) > 0L;
+    }
+
     /**
      * 按条件优先级检查使用证据，并返回拦截或下次检查时间。
      *
@@ -175,16 +188,9 @@ public final class InterceptionRuntime {
             }
         }
         // 结束边界先保存独立休息事实，禁用或旧放行都不能让已经达到的提醒丢失。
+        ReminderOccurrences occurrences = new ReminderOccurrences(usage, bootId, nowWall, nowElapsed);
         if (configured.enabled) {
-            for (ReminderUsageReader.CompletedWindow window : usage.completedWindows()) {
-                ContinuousUsageCycle cycle = usage.cycle(window);
-                if (cycle == null || hasRest(rests, window.cycleKey)) continue;
-                InterceptionDecision due = RuleEngine.completedWindowReminder(packageName, policyId, revision,
-                        policies.level(), window.window, window.interval, cycle.usedMs, nowWall, passDurationMillis(policy));
-                if (due == null) continue;
-                PendingInterception triggered = new PendingInterception(due, UUID.randomUUID().toString(),
-                        bootId, nowWall, nowElapsed, cycle.generation, window.interval.endMs - 1L,
-                         window.cycleKey, window.interval.startMs, -1L, window.interval.endMs);
+            for (PendingInterception triggered : occurrences.newCompleted(policies, packageName, passDurationMillis(policy), rests)) {
                 if (!saveRest(policies, triggered)) return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
                 rests.add(triggered);
                 usage.track(triggered);
@@ -226,22 +232,11 @@ public final class InterceptionRuntime {
                 block -> ignored.stream().anyMatch(value -> value.matches(block)));
         if (current.decision != null && current.decision.kind == InterceptionDecision.Kind.BLOCK) {
             return present(policies, current.decision, presentation, null, null, nowWall, nowElapsed,
-                    current.recheckAfterMs);
+                    current.recheckAfterMs, foregroundObservedAtMs);
         }
         if (current.decision != null) {
-            boolean known = false;
-            for (PendingInterception rest : rests) {
-                if (rest.decision.trigger == current.decision.trigger
-                        && rest.decision.windowId.equals(current.decision.windowId)
-                        && usage.sameOccurrence(rest, current.decision)) known = true;
-            }
-            if (!known) {
-                ContinuousUsageCycle cycle = usage.cycle(current.decision);
-                PendingInterception triggered = new PendingInterception(current.decision,
-                        UUID.randomUUID().toString(), bootId, nowWall, nowElapsed,
-                        cycle == null ? -1L : cycle.generation, nowWall,
-                        usage.keyFor(current.decision), usage.floorFor(current.decision), -1L,
-                        usage.ceilingFor(current.decision));
+            PendingInterception triggered = occurrences.newActive(current.decision, rests);
+            if (triggered != null) {
                 if (!saveRest(policies, triggered)) return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
                 rests.add(triggered);
                 usage.track(triggered);
@@ -265,19 +260,61 @@ public final class InterceptionRuntime {
                     policies.level(), ReminderSchedule.passDurationMillis(
                             policy, selected.decision, passDurationMillis(policy)));
             return present(policies, normalized.decision, presentation, selected, usage.cycle(selected),
-                    nowWall, nowElapsed, nextCheck);
+                    nowWall, nowElapsed, nextCheck, foregroundObservedAtMs);
         }
         if (presentation != null) pendingStore.clearPresentation(presentation.sessionId);
         return InterceptionEvaluation.allow(nextCheck);
     }
 
-    /** @param rests 已触发休息 @param cycleKey 实际窗口发生身份 @return 同次发生是否仍有未完成休息 */
-    private static boolean hasRest(java.util.List<PendingInterception> rests, String cycleKey) {
-        for (PendingInterception rest : rests) {
-            if (rest.decision.trigger == InterceptionDecision.Trigger.WINDOW_CONTINUOUS
-                    && rest.continuousKey.equals(cycleKey)) return true;
+    /**
+     * 在周期锁内按点击时刻结算同策略已经到期的提醒，供访问身份复核成功后一起保存。
+     * @param block 当前禁用展示 @param wall 点击的墙钟毫秒 @param elapsed 点击的单调毫秒
+     * @param submittedBootId 点击时的启动身份 @return 需要保存的提醒事实及各自的真实用量起点
+     */
+    public Map<PendingInterception, Long> dueRemindersAtContinuation(PendingInterception block, long wall,
+            long elapsed, String submittedBootId) {
+        String target = block.decision.packageName;
+        PolicySnapshot policies = storage.snapshot();
+        String policyId = policies.effectivePolicyId(target);
+        if (block.decision.kind != InterceptionDecision.Kind.BLOCK || policies.level() == ControlLevel.SEAL
+                || !bootId.equals(submittedBootId) || !bootId.equals(block.bootId) || !protectionEnabled()
+                || !block.isCurrent(policyId, policies.revisionOf(policyId), policies.level(), wall)) {
+            return Collections.emptyMap();
         }
-        return false;
+        String zone = ZoneId.systemDefault().getId();
+        RuleGroup source = policies.effectiveFor(target);
+        RuleGroup policy = WeekdayRuleSchedule.resolve(source, wall, zone);
+        List<PendingInterception> rests = pendingStore.rests(policyId);
+        if (!source.enabled || rests.isEmpty() && !policy.has(RuleType.CONTINUOUS)
+                && !policy.has(RuleType.WINDOW_CONTINUOUS)) return Collections.emptyMap();
+        UsageTrackingStart tracking = policies.usageStart(policyId);
+        rests.removeIf(rest -> tracking != null
+                && !tracking.includes(rest.bootId, rest.occurredAtMs, rest.startedElapsedMs)
+                || !ReminderSchedule.stillConfigured(source, rest.decision, rest.occurredAtMs, zone));
+        ReminderUsageReader.Snapshot usage = reminderReader.read(policies, policyId, source, policy,
+                target, 0L, bootId, wall, elapsed, zone, rests);
+        ReminderOccurrences occurrences = new ReminderOccurrences(usage, bootId, wall, elapsed);
+        long passMs = passDurationMillis(policy);
+        List<PendingInterception> additions = occurrences.newCompleted(policies, target, passMs, rests);
+        InterceptionDecision due = RuleEngine.evaluateReminders(target, policyId, block.decision.policyRevision,
+                policy, policies.level(), usage.reminderEvidence(wall, zone, bootId, elapsed), passMs,
+                InterceptionEvaluation.DEFAULT_RECHECK_MS).decision;
+        if (due != null) {
+            PendingInterception active = occurrences.newActive(due, rests);
+            if (active != null) additions.add(active);
+        }
+        for (PendingInterception addition : additions) usage.track(addition);
+        rests.addAll(additions);
+        Map<PendingInterception, Long> result = new LinkedHashMap<>();
+        for (PendingInterception rest : rests) {
+            if (rest.occurredAtMs > wall || usage.rested(rest)
+                    || usage.replacedOccurrence(rest) && rest.acknowledgedUsageMs >= 0L) continue;
+            long used = usage.usedAtConfirmation(rest, bootId, wall, elapsed);
+            if (ReminderRepeatPolicy.remainingUsage(rest, used, policies.level(), ReminderRepeatPolicy.limitMillis(rest, policy)) == 0L) {
+                result.put(rest, used);
+            }
+        }
+        return result;
     }
 
     /** @param policies 判定时的配置 @param rest 新触发事实 @return 配置仍相同时原子保存，过期计算交给下次复查 */
@@ -318,10 +355,12 @@ public final class InterceptionRuntime {
      * @param wall 当前墙钟
      * @param elapsed 当前单调时间
      * @param recheckAfterMs 本次规则要求的最迟复查间隔，单位为毫秒
+     * @param foregroundObservedAtMs 目标最近切入的墙钟毫秒，页面内部复查为零
      * @return 已持久化的唯一展示请求
      */
     private InterceptionEvaluation present(PolicySnapshot policies, InterceptionDecision decision, PendingInterception previous,
-            PendingInterception rest, ContinuousUsageCycle cycle, long wall, long elapsed, long recheckAfterMs) {
+            PendingInterception rest, ContinuousUsageCycle cycle, long wall, long elapsed, long recheckAfterMs,
+            long foregroundObservedAtMs) {
         return ContinuousUsageReader.withCycleLock(() -> {
             if (storage.snapshot() != policies) return InterceptionEvaluation.allow(InterceptionEvaluation.DEFAULT_RECHECK_MS);
             if (isPresentationSuppressed(decision)) return InterceptionEvaluation.allow(1L);
@@ -333,12 +372,14 @@ public final class InterceptionRuntime {
                 // 处理标记在本次计算期间变化，立即复查全部规则，避免推迟即将生效的禁用。
                 if (remainingUsage > 0L) return InterceptionEvaluation.allow(1L);
             }
-            PendingInterception reusable = previous;
+            PendingInterception reusable = rest == null ? pendingStore.read(decision.packageName) : previous;
             if (rest != null && decision.policyId.startsWith("group:")) {
                 PendingInterception shared = pendingStore.sharedInterruption(decision.policyId);
                 if (samePresentation(shared, decision, rest)) reusable = shared;
             }
             boolean same = samePresentation(reusable, decision, rest);
+            boolean sameBlockVisit = rest == null && same && reusable.bootId.equals(bootId)
+                    && foregroundObservedAtMs <= reusable.startedAtMs && reusable.decision.samePresentation(decision);
             long rested = cycle == null ? 0L : Math.min(cycle.restMs,
                     ContinuousRestPolicy.requiredRestMillis(decision.policyId,
                             Math.max(decision.minimumInterruptionPauseDurationMs, cycle.requiredRestMs)));
@@ -352,7 +393,8 @@ public final class InterceptionRuntime {
             }
             PendingInterception shown = new PendingInterception(displayed,
                     same ? reusable.sessionId : UUID.randomUUID().toString(), bootId,
-                    Math.max(0L, wall - rested), Math.max(0L, elapsed - rested),
+                    sameBlockVisit ? reusable.startedAtMs : Math.max(0L, wall - rested),
+                    sameBlockVisit ? reusable.startedElapsedMs : Math.max(0L, elapsed - rested),
                     cycle == null ? -1L : cycle.generation,
                     rest == null ? same ? reusable.occurredAtMs : wall : rest.occurredAtMs,
                     rest == null ? "" : rest.continuousKey, rest == null ? 0L : rest.continuousFloorMs,

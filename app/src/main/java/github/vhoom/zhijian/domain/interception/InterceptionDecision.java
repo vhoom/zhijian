@@ -7,7 +7,7 @@ import java.util.Objects;
 /**
  * 规则模块输出的完整拦截决定，足够让运行层启动页面而无需再次解释规则。
  *
- * 维护日期：2026年11月12日
+ * 维护日期：2026年12月09日
  */
 public final class InterceptionDecision {
     /**
@@ -51,6 +51,15 @@ public final class InterceptionDecision {
     public final long passDurationMs;
     /** 中断摩擦的最低持续时间；具体页面可以因自身要求而更长。 */
     public final long minimumInterruptionPauseDurationMs;
+
+    /** @param other 新的规则结果 @return 目标、规则、阈值和展示期限是否一致，累计用量可继续增长 */
+    public boolean samePresentation(InterceptionDecision other) {
+        return other != null && packageName.equals(other.packageName) && policyId.equals(other.policyId)
+                && policyRevision == other.policyRevision && kind == other.kind && trigger == other.trigger
+                && level == other.level && windowId.equals(other.windowId) && limitValue == other.limitValue
+                && resetAtMs == other.resetAtMs && passDurationMs == other.passDurationMs
+                && minimumInterruptionPauseDurationMs == other.minimumInterruptionPauseDurationMs;
+    }
 
     /**
      * 创建一次可直接交给拦截页面执行的决定。

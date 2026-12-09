@@ -1,5 +1,5 @@
 ---
-date: 2026-11-17
+date: 2026-12-09
 ---
 
 # 测试目录与运行说明
@@ -46,7 +46,7 @@ date: 2026-11-17
 | 挑战页静止、操作及完成后的连续休息 | `ContinuousUsageCycleTest` | `RepairContinuationTest#idleAndActiveChallengesPreserveContinuousRest`；真实按压、单词、数独页面及正式周期存储 |
 | 重装、首次生效起点与强度切换 | `UsageTrackingStartTest` | `UsageEvidenceReaderTest`、`UsageTrackingStoreTest`、`InstallationRestoreTest`、`RetreatStorageTest` |
 | 跨日生效与计算耗时后的复查期限 | `InterceptionEvaluationTest`、`WeekdayRuleScheduleTest` | `ForegroundEvaluationTest` 的午夜、延迟回调及额度到期用例 |
-| 随心与修心禁用继续、冻结开关与真实重进 | `BlockContinuationPolicyTest`、`UsageTimelineTest`、`ReminderRepeatPolicyTest` | `BlockContinuationStoreTest`、`RepairContinuationTest`、`InterceptionReentryTest#wuweiContinueAfterReusedPageDoesNotImmediatelyBlockAgain`、`ForegroundEvaluationTest` |
+| 随心与修心禁用继续、冻结开关与真实重进 | `BlockContinuationPolicyTest`、`UsageTimelineTest`、`ReminderRepeatPolicyTest` | `BlockContinuationStoreTest`、`RepairContinuationTest`、`InterceptionReentryTest#wuweiContinueAfterReusedPageDoesNotImmediatelyBlockAgain`、`InterceptionPriorityRuntimeTest`、`ForegroundEvaluationTest`、`InitialChoicePresentationTest` |
 | 连续提醒退出与明确继续、同组提醒间隔 | `ReminderRepeatPolicyTest` | `PendingInterceptionStoreTest` 的退出与继续用例，覆盖两档强度及全天、时段提醒的正式写入和共享休息读取；本次未运行 |
 | 修改使用阈值后的再次提醒与原休息保留 | `ReminderRepeatPolicyTest` | `ReminderThresholdRuntimeTest` 的全天阈值升降、同组换应用及同窗口参数更新，覆盖正式提交与最终展示检查；本次未运行 |
 | 持久化、归档与授权 | `PolicySnapshotTest`、`UsageBucketsTest`、`PassGrantTest` | 存储系列、`UsageArchiveStoreTest`、`PendingInterceptionStoreTest` |
@@ -70,7 +70,7 @@ date: 2026-11-17
 
 ## 当前审查结论
 
-清单与源码数量一致：77个本地测试类、458个方法；54个设备测试类、320个方法。共享夹具及Debug预览入口不计入JUnit清单。循环中的多个档位和参数组合不额外计数。本次实际执行结果以[前台窗口修复验证](前台窗口修复验证.md)为准。
+源码包含 77 个本地测试类的 458 个方法，以及 55 个设备测试类的 329 个方法。计数按 JUnit 测试方法计算。禁用与提醒同时到期、焦点窗口去重和控件保留的 6 个新增设备用例已完成静态核对。此前的运行记录见[前台窗口修复验证](前台窗口修复验证.md)。
 
 已将脱离正式调用链的优先级辅助类测试替换为 `RuleEnginePriorityTest`，直接验证当前规则入口；设备优先级夹具现在分别保存展示、休息事实和周期，断言新禁用优先展示且原休息保留。前台调度测试补齐真实启动请求、旧结果不启动、独立初始化与静心分支断言，并清理测试组自己的限制事实。
 

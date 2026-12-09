@@ -24,7 +24,7 @@ import java.util.Set;
 /**
  * 每个目标应用只保存一个未完成会话；后台同步落盘后才允许启动拦截页面。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class PendingInterceptionStore {
     private static final String REST_PREFIX = "reminder-rest:";
@@ -150,30 +150,53 @@ public final class PendingInterceptionStore {
     /** @param key 事实或展示记录键 @param pending 完整待处理事实 */
     private void saveAt(String key, PendingInterception pending) {
         synchronized (LOCK) {
-            try {
-                InterceptionDecision d = pending.decision;
-                int variant = copyVariantForSession(pending.sessionId);
-                if (variant < 0) variant = key.startsWith(REST_PREFIX) || key.startsWith(BLOCK_PREFIX)
-                        ? 0 : InterceptionCopyStore.next(context);
-                JSONObject row = new JSONObject().put("package", d.packageName).put("policy", d.policyId)
-                        .put("revision", d.policyRevision).put("kind", d.kind.name())
-                        .put("trigger", d.trigger.name()).put("level", d.level.name())
-                        .put("window", d.windowId).put("current", d.currentValue)
-                        .put("limit", d.limitValue).put("reset", d.resetAtMs)
-                        .put("pass", d.passDurationMs).put("pause", d.minimumInterruptionPauseDurationMs)
-                        .put("session", pending.sessionId).put("boot", pending.bootId)
-                        .put("wall", pending.startedAtMs).put("elapsed", pending.startedElapsedMs)
-                        .put("generation", pending.cycleGeneration).put("occurred", pending.occurredAtMs)
-                        .put("cycleKey", pending.continuousKey).put("cycleFloor", pending.continuousFloorMs)
-                        .put("acknowledgedUsage", pending.acknowledgedUsageMs)
-                        .put("cycleCeiling", pending.continuousCeilingMs)
-                        .put("copyVariant", variant);
-                if (!preferences.edit().putString(key, row.toString()).commit()) {
-                    throw new IllegalStateException("Could not save pending interception");
-                }
-            } catch (JSONException invalid) {
-                throw new IllegalArgumentException("Invalid pending interception", invalid);
+            if (!preferences.edit().putString(key, encode(key, pending, pending.acknowledgedUsageMs)).commit()) {
+                throw new IllegalStateException("Could not save pending interception");
             }
+        }
+    }
+
+    /** 在周期锁和访问确认锁内一次保存到期提醒，保留休息身份、统计窗口和页面。
+     * @param due 点击时已到期的事实与真实用量起点，单位为毫秒 */
+    public void acknowledgeDueRests(Map<PendingInterception, Long> due) {
+        if (due.isEmpty()) return;
+        synchronized (LOCK) {
+            SharedPreferences.Editor editor = preferences.edit();
+            for (Map.Entry<PendingInterception, Long> entry : due.entrySet()) {
+                PendingInterception rest = entry.getKey();
+                String key = restKey(rest);
+                PendingInterception current = read(key);
+                if (current != null && (!current.sessionId.equals(rest.sessionId)
+                        || current.acknowledgedUsageMs > entry.getValue())) continue;
+                editor.putString(key, encode(key, rest, entry.getValue()));
+            }
+            if (!editor.commit()) throw new IllegalStateException("Could not save due reminder acknowledgements");
+        }
+    }
+
+    /** @param key 展示或事实存储键 @param pending 当前事实 @param acknowledgedMs 已确认用量，未确认时为 -1
+     * @return 包含原会话身份和文案选择的持久化记录 */
+    private String encode(String key, PendingInterception pending, long acknowledgedMs) {
+        try {
+            InterceptionDecision d = pending.decision;
+            int variant = copyVariantForSession(pending.sessionId);
+            if (variant < 0) variant = key.startsWith(REST_PREFIX) || key.startsWith(BLOCK_PREFIX)
+                    ? 0 : InterceptionCopyStore.next(context);
+            return new JSONObject().put("package", d.packageName).put("policy", d.policyId)
+                    .put("revision", d.policyRevision).put("kind", d.kind.name())
+                    .put("trigger", d.trigger.name()).put("level", d.level.name())
+                    .put("window", d.windowId).put("current", d.currentValue)
+                    .put("limit", d.limitValue).put("reset", d.resetAtMs)
+                    .put("pass", d.passDurationMs).put("pause", d.minimumInterruptionPauseDurationMs)
+                    .put("session", pending.sessionId).put("boot", pending.bootId)
+                    .put("wall", pending.startedAtMs).put("elapsed", pending.startedElapsedMs)
+                    .put("generation", pending.cycleGeneration).put("occurred", pending.occurredAtMs)
+                    .put("cycleKey", pending.continuousKey).put("cycleFloor", pending.continuousFloorMs)
+                    .put("acknowledgedUsage", acknowledgedMs)
+                    .put("cycleCeiling", pending.continuousCeilingMs)
+                    .put("copyVariant", variant).toString();
+        } catch (JSONException invalid) {
+            throw new IllegalArgumentException("Invalid pending interception", invalid);
         }
     }
 
