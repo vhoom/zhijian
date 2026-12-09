@@ -1,6 +1,7 @@
 package github.vhoom.zhijian.ui.interception;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.SystemClock;
 import android.view.ContextThemeWrapper;
@@ -22,6 +23,7 @@ import github.vhoom.zhijian.data.model.policy.ControlLevel;
 import github.vhoom.zhijian.data.model.settings.InteractionSettings;
 import github.vhoom.zhijian.data.model.settings.InterceptionOptions;
 import github.vhoom.zhijian.data.store.settings.InteractionSettingsStore;
+import github.vhoom.zhijian.data.store.settings.GlobalSettings;
 import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.ModeFlowPlan;
 import github.vhoom.zhijian.fixture.InitialPageSessions;
@@ -49,7 +51,7 @@ import static org.junit.Assert.*;
 /**
  * 共用首屏回归：控件独立抽样、主句保留、无为特殊事件、滑动取消和系统重建。
  *
- * 维护日期：2026年11月14日
+ * 维护日期：2026年12月09日
  */
 public class InitialChoicePresentationTest {
     /** 冷启动先在测试线程等待存储就绪，避免读取尚未装配的异步页面。 */
@@ -78,6 +80,33 @@ public class InitialChoicePresentationTest {
                     });
                 }
             }
+        }
+    }
+
+    /** 正式窗口收到相同请求保留正在操作的控件；同会话转交到另一个目标时仍重新绑定。 */
+    @Test public void repeatedProductionIntentKeepsActualControlViews() {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        org.junit.Assume.assumeTrue(GlobalSettings.readProtectionEnabled(context));
+        String session = "visible-" + java.util.UUID.randomUUID();
+        try (ActivityScenario<InterceptionActivity> scenario = ActivityScenario.launch(
+                InterceptionActivity.debugIntent(context, InterceptionDecision.Kind.BLOCK, ControlLevel.MORTAL, "preview"))) {
+            scenario.onActivity(activity -> {
+                InterceptionDecision ban = new InterceptionDecision("test.visible", "group:visible", 1L,
+                        InterceptionDecision.Kind.BLOCK, InterceptionDecision.Trigger.WINDOW_BAN, ControlLevel.MORTAL,
+                        "night", 1L, 1L, System.currentTimeMillis() + 60_000L, 60_000L, 0L);
+                Intent request = InterceptionActivity.intent(context, ban, "测试目标", session);
+                activity.onNewIntent(request);
+                LinearLayout actions = activity.findViewById(R.id.interception_general_actions);
+                View original = actions.getChildAt(0);
+                assertNotNull(original);
+                activity.onNewIntent(new Intent(request));
+                LinearLayout retained = activity.findViewById(R.id.interception_general_actions);
+                assertSame(actions, retained);
+                assertSame(original, retained.getChildAt(0));
+                activity.onNewIntent(new Intent(request).putExtra(
+                        github.vhoom.zhijian.ui.interception.request.InterceptionIntents.EXTRA_PACKAGE, "test.other"));
+                assertNotSame(actions, activity.findViewById(R.id.interception_general_actions));
+            });
         }
     }
 

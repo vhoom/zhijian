@@ -20,17 +20,19 @@ import github.vhoom.zhijian.data.source.ContinuousUsageReader;
 import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.ReminderRepeatPolicy;
 import github.vhoom.zhijian.domain.usage.ContinuousUsageCycle;
+import github.vhoom.zhijian.runtime.interception.InterceptionRuntime;
 import github.vhoom.zhijian.util.time.BootIdentity;
 import github.vhoom.zhijian.util.diagnostics.DiagnosticLog;
 
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /**
  * 拦截结果提交实现：挑战只描述审计，允许行为由状态机决定。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class InterceptionOutcomeWriter {
     private final Context context;
@@ -105,7 +107,7 @@ public final class InterceptionOutcomeWriter {
         }
         if (effect == InterceptionEffect.RETURN_TO_TARGET && decision.level != ControlLevel.SEAL
                 && decision.kind == InterceptionDecision.Kind.BLOCK) {
-            return saved.thenRun(() -> acknowledgeBlock(decision, sessionId, nowWall));
+            return saved.thenRunAsync(() -> acknowledgeBlock(decision, sessionId, nowWall, nowElapsed, submittedBootId));
         }
         return issueGrant || effect == InterceptionEffect.RETURN_TO_TARGET
                 ? saved.thenRun(() -> new PendingInterceptionStore(context)
@@ -133,8 +135,10 @@ public final class InterceptionOutcomeWriter {
      * @param decision 用户确认的冻结规则
      * @param sessionId 已提交结果的页面身份
      * @param confirmedAtMs 本次提交时间，异步保存完成不刷新访问边界
+     * @param elapsedMs 点击时的单调毫秒 @param bootId 点击时的启动身份
      */
-    private void acknowledgeBlock(InterceptionDecision decision, String sessionId, long confirmedAtMs) {
+    private void acknowledgeBlock(InterceptionDecision decision, String sessionId, long confirmedAtMs,
+            long elapsedMs, String bootId) {
         ContinuousUsageReader.withCycleLock(() -> {
             PendingInterceptionStore pending = new PendingInterceptionStore(context);
             PendingInterception shown = pending.read(decision.packageName);
@@ -142,10 +146,14 @@ public final class InterceptionOutcomeWriter {
                 DiagnosticLog.warn("outcome", sessionId, "block_continuation_skipped reason=stale_session");
                 return null;
             }
-            if (new BlockContinuationStore(context).ignore(shown, decision, confirmedAtMs)) {
+            Map<PendingInterception, Long> due = new InterceptionRuntime(context)
+                    .dueRemindersAtContinuation(shown, confirmedAtMs, elapsedMs, bootId);
+            if (new BlockContinuationStore(context).ignore(shown, decision, confirmedAtMs,
+                    () -> pending.acknowledgeDueRests(due))) {
                 pending.clearPresentation(sessionId);
                 DiagnosticLog.info("outcome", sessionId, "block_continuation_applied level=" + decision.level.code
-                        + " trigger=" + decision.trigger.code + " confirmed_at_ms=" + confirmedAtMs);
+                        + " trigger=" + decision.trigger.code + " confirmed_at_ms=" + confirmedAtMs
+                        + " acknowledged_reminders=" + due.size());
             } else {
                 DiagnosticLog.warn("outcome", sessionId, "block_continuation_skipped reason=changed_rule_or_visit");
             }

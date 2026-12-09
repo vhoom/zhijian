@@ -21,6 +21,7 @@ import github.vhoom.zhijian.domain.interception.InterceptionDecision;
 import github.vhoom.zhijian.domain.interception.InterceptionEvaluation;
 import github.vhoom.zhijian.domain.interception.RetreatReentryPolicy;
 import github.vhoom.zhijian.runtime.interception.InterceptionRuntime;
+import github.vhoom.zhijian.runtime.interception.VisibleInterception;
 import github.vhoom.zhijian.ui.interception.InterceptionActivity;
 import github.vhoom.zhijian.util.diagnostics.DiagnosticLog;
 import github.vhoom.zhijian.util.diagnostics.InterceptionLaunchDiagnostics;
@@ -33,7 +34,7 @@ import java.util.concurrent.Executors;
 /**
  * 前台窗口事件的系统 Adapter；规则解释与交互流程分别交给运行模块和拦截页面。
  *
- * 维护日期：2026年12月06日
+ * 维护日期：2026年12月09日
  */
 public final class ZhijianAccessibilityService extends AccessibilityService {
     private static final String TAG = "ZhijianInterception";
@@ -155,14 +156,14 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
                     "transient_window_ignored package=" + actualPackage + " class=" + className);
             return;
         }
-        if (kind == ForegroundWindowClassifier.Kind.VERIFY_APPLICATION && windowConfirmationPending
-                && Objects.equals(actualPackage, pendingWindowPackage)) return;
+        boolean covered = VisibleInterception.covers(actualPackage);
+        boolean ambiguous = kind == ForegroundWindowClassifier.Kind.VERIFY_APPLICATION;
+        if ((covered || ambiguous) && windowConfirmationPending && Objects.equals(actualPackage, pendingWindowPackage)) return;
         long request = ++windowEventGeneration;
         windowConfirmationPending = false;
         pendingWindowPackage = null;
         long observedAtMs = System.currentTimeMillis();
-        if (kind == ForegroundWindowClassifier.Kind.VERIFY_APPLICATION
-                && !Objects.equals(actualPackage, foregroundPackage)) {
+        if (covered || ambiguous && !Objects.equals(actualPackage, foregroundPackage)) {
             DiagnosticLog.sample("window_verify:" + actualPackage, "accessibility",
                     "window_foreground_verification_requested package=" + actualPackage + " class=" + className);
             confirmForegroundWindow(request, actualPackage, observedAtMs);
@@ -182,6 +183,10 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
         pendingWindowPackage = packageName;
         main.postDelayed(() -> {
             if (stopped || request != windowEventGeneration || !windowConfirmationPending) return;
+            if (VisibleInterception.covers(packageName)) {
+                completeWindowConfirmation(request, packageName, observedAtMs, getPackageName(), null);
+                return;
+            }
             try {
                 evaluator.execute(() -> {
                     String actualPackage = null;
@@ -215,7 +220,9 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
         if (failure != null) {
             DiagnosticLog.error("accessibility", "", "window_foreground_confirmation_failed package="
                     + requestedPackage, failure);
-        } else if (actualPackage != null) {
+        }
+        if (VisibleInterception.covers(requestedPackage)) actualPackage = getPackageName();
+        if (actualPackage != null) {
             if (!actualPackage.equals(requestedPackage)) {
                 DiagnosticLog.sample("window_verified:" + requestedPackage, "accessibility",
                         "window_foreground_verified event_package=" + requestedPackage
@@ -407,6 +414,11 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
                     SystemClock.elapsedRealtime(), ZoneId.systemDefault().getId()));
             return;
         }
+        if (VisibleInterception.isShowing(result.pending.sessionId, result.decision)) {
+            scheduleEvaluation(result.recheckDelayMs(evaluatedAtWallMs, evaluatedAtElapsedMs,
+                    SystemClock.elapsedRealtime(), ZoneId.systemDefault().getId()));
+            return;
+        }
         DiagnosticLog.info("evaluation", result.pending.sessionId, "block package=" + packageName
                 + " trigger=" + result.decision.trigger.code
                 + " level=" + result.decision.level.code
@@ -585,7 +597,8 @@ public final class ZhijianAccessibilityService extends AccessibilityService {
             return;
         }
         InterceptionDecision decision = pending.decision;
-        if (runtime.isPresentationSuppressed(decision)) {
+        if (VisibleInterception.isShowing(pending.sessionId, decision)) return;
+        if (runtime.isLaunchSuppressed(pending)) {
             DiagnosticLog.info("launch", pending.sessionId, "suppressed_after_continuation_or_grant");
             scheduleEvaluation(1L);
             return;

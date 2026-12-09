@@ -11,7 +11,7 @@ import java.util.List;
 /**
  * 未启用临时放行的提醒按新增实际用量再次触发；不修改真实周期、休息或禁用额度。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class ReminderRepeatPolicy {
     /** 纯判定策略不持有系统状态。 */
@@ -74,10 +74,15 @@ public final class ReminderRepeatPolicy {
      */
     public static long remainingUsage(PendingInterception rest, ContinuousUsageCycle cycle,
             ControlLevel level, long limitMs) {
+        return remainingUsage(rest, cycle == null ? rest.acknowledgedUsageMs : cycle.usedMs, level, limitMs);
+    }
+
+    /** @param rest 已触发提醒 @param usedMs 本次判定实际累计毫秒 @param level 生效强度
+     * @param limitMs 当前阈值毫秒 @return 下一次提醒前剩余的使用毫秒 */
+    public static long remainingUsage(PendingInterception rest, long usedMs, ControlLevel level, long limitMs) {
         if (!acknowledged(rest, level)) return 0L;
-        long used = cycle == null ? rest.acknowledgedUsageMs : cycle.usedMs;
         return Math.max(0L, Math.max(1L, limitMs)
-                - sinceAcknowledged(used, rest.acknowledgedUsageMs));
+                - sinceAcknowledged(usedMs, rest.acknowledgedUsageMs));
     }
 
     /** @param rest 原提醒 @param level 当前强度

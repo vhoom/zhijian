@@ -13,7 +13,7 @@ import java.util.function.Predicate;
 /**
  * 纯规则模块：同一证据始终得到同一决定，不读取 Android 状态也不产生副作用。
  *
- * 维护日期：2026年11月16日
+ * 维护日期：2026年12月09日
  */
 public final class RuleEngine {
     private static final long MINUTE_MS = 60_000L;
@@ -155,42 +155,47 @@ public final class RuleEngine {
                         match.trigger, match.windowId, match.count, match.limitCount, match.resetAtMs,
                         match.passDurationMs > 0L ? match.passDurationMs : passDurationMs).decision);
             }
-
-            blocks.removeIf(block -> level != ControlLevel.SEAL && ignoredBlock.test(block));
-            if (!blocks.isEmpty()) return combineBlocks(blocks, evidence.nowMs, nextCheck);
-
-            RuleWindow reminder = ReminderSchedule.activeWindow(policy, evidence.nowMs, evidence.zoneId);
-            for (RuleWindow window : policy.windowsFor(RuleType.WINDOW_CONTINUOUS)) {
-                RuleWindowSchedule.Interval interval = RuleWindowSchedule.activeInterval(window, evidence.nowMs, evidence.zoneId);
-                nextCheck = Math.min(nextCheck, interval == null ? RuleWindowSchedule.millisUntilNextStart(
-                        window, evidence.nowMs, evidence.zoneId) : interval.endMs - evidence.nowMs);
-            }
-            if (reminder != null) {
-                long used = evidence.windowContinuousMs(reminder.id);
-                if (used >= reminder.limitDurationMillis) {
-                    return interrupt(packageName, policyId, revision, level,
-                            InterceptionDecision.Trigger.WINDOW_CONTINUOUS, reminder.id, used,
-                            reminder.limitDurationMillis, reminder.scheduledPassDurationMillis > 0L
-                                    ? reminder.scheduledPassDurationMillis : passDurationMs,
-                            reminder.interruptionPauseMillis);
-                }
-                return InterceptionEvaluation.allow(Math.min(nextCheck, reminder.limitDurationMillis - used));
-            }
-
-            if (policy.has(RuleType.CONTINUOUS)) {
-                long limit = policy.continuousLimitMillis;
-                if (evidence.continuousMs >= limit) {
-                    return interrupt(packageName, policyId, revision, level,
-                            InterceptionDecision.Trigger.CONTINUOUS, "", evidence.continuousMs,
-                            limit, passDurationMs,
-                            policy.interruptionPauseMillis);
-                }
-                nextCheck = Math.min(nextCheck, limit - evidence.continuousMs);
-            }
         }
-
         blocks.removeIf(block -> level != ControlLevel.SEAL && ignoredBlock.test(block));
         if (!blocks.isEmpty()) return combineBlocks(blocks, evidence.nowMs, nextCheck);
+        return evaluateReminders(packageName, policyId, revision, policy, level, evidence, passDurationMs, nextCheck);
+    }
+
+    /** 判定当前生效的连续提醒，时段提醒覆盖当天的全天提醒。
+     * @param packageName 目标应用 @param policyId 生效策略 @param revision 规则版本 @param policy 已按星期解析的规则
+     * @param level 强度 @param evidence 本次用量证据 @param passDurationMs 缺省放行毫秒 @param nextCheck 其他规则的复查期限毫秒
+     * @return 到期提醒或下一次复查间隔 */
+    public static InterceptionEvaluation evaluateReminders(String packageName, String policyId, long revision,
+            RuleGroup policy, ControlLevel level, UsageEvidence evidence, long passDurationMs, long nextCheck) {
+        if (!evidence.available) return InterceptionEvaluation.allow(nextCheck);
+        RuleWindow reminder = ReminderSchedule.activeWindow(policy, evidence.nowMs, evidence.zoneId);
+        for (RuleWindow window : policy.windowsFor(RuleType.WINDOW_CONTINUOUS)) {
+            RuleWindowSchedule.Interval interval = RuleWindowSchedule.activeInterval(window, evidence.nowMs, evidence.zoneId);
+            nextCheck = Math.min(nextCheck, interval == null ? RuleWindowSchedule.millisUntilNextStart(
+                    window, evidence.nowMs, evidence.zoneId) : interval.endMs - evidence.nowMs);
+        }
+        if (reminder != null) {
+            long used = evidence.windowContinuousMs(reminder.id);
+            if (used >= reminder.limitDurationMillis) {
+                return interrupt(packageName, policyId, revision, level,
+                        InterceptionDecision.Trigger.WINDOW_CONTINUOUS, reminder.id, used,
+                        reminder.limitDurationMillis, reminder.scheduledPassDurationMillis > 0L
+                                ? reminder.scheduledPassDurationMillis : passDurationMs,
+                        reminder.interruptionPauseMillis);
+            }
+            return InterceptionEvaluation.allow(Math.min(nextCheck, reminder.limitDurationMillis - used));
+        }
+
+        if (policy.has(RuleType.CONTINUOUS)) {
+            long limit = policy.continuousLimitMillis;
+            if (evidence.continuousMs >= limit) {
+                return interrupt(packageName, policyId, revision, level,
+                        InterceptionDecision.Trigger.CONTINUOUS, "", evidence.continuousMs,
+                        limit, passDurationMs,
+                        policy.interruptionPauseMillis);
+            }
+            nextCheck = Math.min(nextCheck, limit - evidence.continuousMs);
+        }
         return InterceptionEvaluation.allow(nextCheck);
     }
 

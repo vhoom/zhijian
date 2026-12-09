@@ -23,7 +23,7 @@ import java.util.function.Consumer;
 /**
  * 首次选择与二次询问共用的双路由页面，继续意图由阶段决定。
  *
- * 维护日期：2026年11月13日
+ * 维护日期：2026年12月09日
  */
 public final class ActionChoicePage extends BaseInterceptionPage {
     private final LinearLayout actions;
@@ -49,10 +49,9 @@ public final class ActionChoicePage extends BaseInterceptionPage {
 
     /** 本次打开内复用控件方案；主句仍按原运行会话读取，特殊首屏也保留主句。 */
     @Override public void render() {
+        if (actions.getChildCount() > 0) return;
         Scenario copy = appearance.scenario(confirmation ? Page.CONFIRMATION : Page.GENERAL, State.IDLE);
         ((TextView) findViewById(confirmation ? R.id.interception_confirmation_title : R.id.interception_general_title)).setText(copy.headline);
-        pause();
-        actions.removeAllViews();
         for (int index = 0; index < plan.actions.size(); index++) addAction(plan.actions.get(index), index);
     }
 
